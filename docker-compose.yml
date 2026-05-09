@@ -1,0 +1,171 @@
+version: "3.9"
+
+services:
+  # ── API (FastAPI) ──────────────────────────────────────────────
+  api:
+    build:
+      context: ./backend
+      target: production
+    ports:
+      - "8000:8000"
+    env_file: ./backend/.env
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    volumes:
+      - ./backend/models:/app/models:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ── Celery Worker (GPU-capable) ────────────────────────────────
+  worker:
+    build:
+      context: ./backend
+      target: production
+    command: >
+      celery -A app.tasks.analysis_task.celery_app worker
+      --loglevel=info
+      --queues=analysis
+      --concurrency=2
+      --max-tasks-per-child=50
+    env_file: ./backend/.env
+    depends_on:
+      - redis
+      - db
+      - minio
+    volumes:
+      - ./backend/models:/app/models:ro
+    restart: unless-stopped
+    # Uncomment for GPU:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+  # ── Celery Beat (scheduled tasks) ─────────────────────────────
+  beat:
+    build:
+      context: ./backend
+      target: production
+    command: celery -A app.tasks.analysis_task.celery_app beat --loglevel=info
+    env_file: ./backend/.env
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+  # ── Celery Flower (monitoring) ─────────────────────────────────
+  flower:
+    build:
+      context: ./backend
+      target: production
+    command: celery -A app.tasks.analysis_task.celery_app flower --port=5555
+    ports:
+      - "5555:5555"
+    env_file: ./backend/.env
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+  # ── PostgreSQL ─────────────────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: chess
+      POSTGRES_PASSWORD: chess
+      POSTGRES_DB: chess_vision
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chess"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ── Redis ──────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    command: redis-server --maxmemory 512mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ── MinIO (S3-compatible local storage) ────────────────────────
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    restart: unless-stopped
+
+  # ── MinIO bucket init ──────────────────────────────────────────
+  minio-init:
+    image: minio/mc
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      sleep 5;
+      mc alias set local http://minio:9000 minioadmin minioadmin;
+      mc mb --ignore-existing local/chess-images;
+      mc mb --ignore-existing local/chess-models;
+      mc anonymous set public local/chess-images;
+      "
+    restart: "no"
+
+  # ── Nginx reverse proxy ────────────────────────────────────────
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./docker/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./docker/certs:/etc/nginx/certs:ro
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  # ── Frontend (Next.js) ─────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8000/api/v1
+        NEXT_PUBLIC_WS_URL: ws://localhost:8000/api/v1/ws
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
