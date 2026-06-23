@@ -12,13 +12,12 @@ import structlog
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.cv.pipeline import ChessVisionPipeline
-from app.services.stockfish_service import StockfishService
+from app.services.stockfish_service import AsyncStockfishService
 
 logger = structlog.get_logger()
 router = APIRouter()
 
 FRAME_INTERVAL = 0.5       # minimum seconds between analysis calls
-DIFF_THRESHOLD = 0.05      # skip if position hash unchanged
 
 
 class LiveSession:
@@ -26,13 +25,14 @@ class LiveSession:
         self.last_fen: Optional[str] = None
         self.last_processed: float = 0.0
         self.pipeline = ChessVisionPipeline()
-        self.engine = StockfishService()
+        self.engine = AsyncStockfishService()
 
     def should_process(self) -> bool:
         return time.monotonic() - self.last_processed >= FRAME_INTERVAL
 
     async def process_frame(self, image_bytes: bytes, turn_hint: str = "w") -> dict:
-        result = await asyncio.get_event_loop().run_in_executor(
+        loop = asyncio.get_event_loop()
+        result = await loop.run_in_executor(
             None, self.pipeline.run, image_bytes
         )
 
@@ -46,7 +46,6 @@ class LiveSession:
         self.last_fen = fen
         self.last_processed = time.monotonic()
 
-        # Engine analysis (non-blocking)
         engine_result = await self.engine.analyze(fen, turn=turn_hint, depth=15, multipv=3)
         return {
             "type": "position",
@@ -56,6 +55,9 @@ class LiveSession:
             "evaluation_cp": engine_result.get("eval_cp"),
             "candidate_moves": engine_result.get("candidates", []),
         }
+
+    def close(self):
+        self.engine.close()
 
 
 @router.websocket("/monitor")
@@ -96,4 +98,4 @@ async def live_monitor(websocket: WebSocket):
     except WebSocketDisconnect:
         logger.info("ws_disconnected")
     finally:
-        session.engine.close()
+        session.close()

@@ -54,6 +54,7 @@ class PieceClassifier:
     """
 
     _instance: Optional["PieceClassifier"] = None
+    _lock = __import__("threading").Lock()
 
     def __init__(self, model_path: str, device: str = "auto"):
         self.device = self._resolve_device(device)
@@ -64,10 +65,12 @@ class PieceClassifier:
     @classmethod
     def get_instance(cls) -> "PieceClassifier":
         if cls._instance is None:
-            cls._instance = cls(
-                model_path=settings.yolo_model_path,
-                device=settings.yolo_device,
-            )
+            with cls._lock:
+                if cls._instance is None:  # double-checked locking
+                    cls._instance = cls(
+                        model_path=settings.yolo_model_path,
+                        device=settings.yolo_device,
+                    )
         return cls._instance
 
     def classify_cells(
